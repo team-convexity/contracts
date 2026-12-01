@@ -4,7 +4,7 @@ mod test {
     use soroban_sdk::{testutils::Address as _, token, vec, Address, BytesN, Env, IntoVal, String, Symbol, Vec};
 
     use crate::{
-        CashAllowance, ContractError, ItemAllowance, ProjectContract, ProjectContractClient, Roles,
+        CashAllowance, ContractError, FundedCashAllocation, ItemAllowance, ProjectContract, ProjectContractClient, Roles,
         CASH_ALLOWANCES_KEY, ITEM_ALLOWANCES_KEY,
     };
 
@@ -107,20 +107,33 @@ mod test {
         let (client, owner, _, ngo, beneficiary, vendor) = setup_contract(&env);
         let currency = String::from_str(&env, "USDC");
         let custody = Address::generate(&env);
+        let source = Address::generate(&env);
         let recipient = Address::generate(&env);
         let asset = env.register_stellar_asset_contract_v2(owner.clone()).address();
         let tokens = token::Client::new(&env, &asset);
         let reference = BytesN::from_array(&env, &[1; 32]);
         let other_reference = BytesN::from_array(&env, &[2; 32]);
 
-        token::StellarAssetClient::new(&env, &asset).mint(&custody, &75);
+        let wrong_vendor = Address::generate(&env);
+        token::StellarAssetClient::new(&env, &asset).mint(&source, &100);
+        client.add_role(&owner, &PROJECT_ID, &ROLE_VENDOR, &wrong_vendor);
         client.set_cash_withdrawal_funding(&owner, &PROJECT_ID, &currency, &asset, &custody);
         client.set_cash_withdrawal_funding(&owner, &PROJECT_ID, &currency, &asset, &custody);
         assert!(client.try_set_cash_withdrawal_funding(&owner, &2, &currency, &asset, &custody).is_err());
         assert_eq!(client.get_cash_withdrawal_funding(&PROJECT_ID, &currency).asset, asset);
 
         client.allocate_cash_allowance(&ngo, &PROJECT_ID, &beneficiary, &100, &currency, &None);
-        client.claim_cash_allowance(&beneficiary, &PROJECT_ID, &currency, &40, &Some(vendor.clone()));
+        assert!(client.try_withdraw_cash(&beneficiary, &PROJECT_ID, &currency, &1, &recipient, &ROLE_BENEFICIARY, &reference).is_err());
+        let allocations = vec![&env, FundedCashAllocation { beneficiary: beneficiary.clone(), amount: 100 }];
+        client.fund_cash_allowances(&ngo, &PROJECT_ID, &currency, &source, &vendor, &allocations, &reference);
+        assert_eq!(tokens.balance(&source), 0);
+        assert_eq!(tokens.balance(&custody), 100);
+        assert!(client.try_fund_cash_allowances(&ngo, &PROJECT_ID, &currency, &source, &vendor, &allocations, &reference).is_err());
+        assert!(client.try_fund_cash_allowances(&ngo, &PROJECT_ID, &currency, &source, &vendor, &allocations, &other_reference).is_err());
+        assert_eq!(client.get_funded_cash_balance(&PROJECT_ID, &currency, &beneficiary, &ROLE_BENEFICIARY), 100);
+        assert!(client.try_claim_funded_cash(&beneficiary, &PROJECT_ID, &currency, &1, &wrong_vendor, &reference).is_err());
+        client.claim_funded_cash(&beneficiary, &PROJECT_ID, &currency, &40, &vendor, &reference);
+        assert!(client.try_claim_funded_cash(&beneficiary, &PROJECT_ID, &currency, &1, &vendor, &reference).is_err());
 
         assert!(client.try_withdraw_cash(&beneficiary, &PROJECT_ID, &currency, &1, &recipient, &ROLE_VENDOR, &reference).is_err());
         assert!(client.try_withdraw_cash(&vendor, &PROJECT_ID, &currency, &1, &custody, &ROLE_VENDOR, &reference).is_err());
@@ -128,12 +141,14 @@ mod test {
         client.withdraw_cash(&vendor, &PROJECT_ID, &currency, &40, &recipient, &ROLE_VENDOR, &reference);
         assert!(client.try_withdraw_cash(&beneficiary, &PROJECT_ID, &currency, &25, &recipient, &ROLE_BENEFICIARY, &reference).is_err());
         assert_eq!(tokens.balance(&recipient), 65);
-        assert_eq!(tokens.balance(&custody), 10);
-        assert_eq!(client.get_cash_allowance(&PROJECT_ID, &beneficiary, &currency).amount, 35);
-        assert_eq!(client.get_cash_allowance(&PROJECT_ID, &vendor, &currency).amount, 0);
+        assert_eq!(tokens.balance(&custody), 35);
+        assert_eq!(client.get_funded_cash_balance(&PROJECT_ID, &currency, &beneficiary, &ROLE_BENEFICIARY), 35);
+        assert_eq!(client.get_funded_cash_balance(&PROJECT_ID, &currency, &vendor, &ROLE_VENDOR), 0);
+        assert_eq!(client.get_cash_allowance(&PROJECT_ID, &beneficiary, &currency).amount, 100);
 
-        assert!(client.try_withdraw_cash(&beneficiary, &PROJECT_ID, &currency, &20, &recipient, &ROLE_BENEFICIARY, &other_reference).is_err());
-        assert_eq!(client.get_cash_allowance(&PROJECT_ID, &beneficiary, &currency).amount, 35);
+        assert!(client.try_claim_funded_cash(&beneficiary, &PROJECT_ID, &currency, &36, &vendor, &other_reference).is_err());
+        assert!(client.try_withdraw_cash(&beneficiary, &PROJECT_ID, &currency, &36, &recipient, &ROLE_BENEFICIARY, &other_reference).is_err());
+        assert_eq!(client.get_funded_cash_balance(&PROJECT_ID, &currency, &beneficiary, &ROLE_BENEFICIARY), 35);
         assert_eq!(tokens.balance(&recipient), 65);
     }
 
@@ -141,7 +156,7 @@ mod test {
     fn cash_withdrawal_requires_authority_from_the_custody_account() {
         let env = Env::default();
         env.mock_all_auths();
-        let (client, owner, _, ngo, beneficiary, _) = setup_contract(&env);
+        let (client, owner, _, ngo, beneficiary, vendor) = setup_contract(&env);
         let currency = String::from_str(&env, "USDC");
         let custody = Address::generate(&env);
         let recipient = Address::generate(&env);
@@ -150,8 +165,9 @@ mod test {
         let reference = BytesN::from_array(&env, &[1; 32]);
 
         client.set_cash_withdrawal_funding(&owner, &PROJECT_ID, &currency, &asset, &custody);
-        client.allocate_cash_allowance(&ngo, &PROJECT_ID, &beneficiary, &100, &currency, &None);
-        token::StellarAssetClient::new(&env, &asset).mint(&custody, &100);
+        token::StellarAssetClient::new(&env, &asset).mint(&ngo, &100);
+        let allocations = vec![&env, FundedCashAllocation { beneficiary: beneficiary.clone(), amount: 100 }];
+        client.fund_cash_allowances(&ngo, &PROJECT_ID, &currency, &ngo, &vendor, &allocations, &reference);
 
         env.mock_auths(&[MockAuth {
             address: &beneficiary,
@@ -164,7 +180,7 @@ mod test {
             },
         }]);
         assert!(client.try_withdraw_cash(&beneficiary, &PROJECT_ID, &currency, &50, &recipient, &ROLE_BENEFICIARY, &reference).is_err());
-        assert_eq!(client.get_cash_allowance(&PROJECT_ID, &beneficiary, &currency).amount, 100);
+        assert_eq!(client.get_funded_cash_balance(&PROJECT_ID, &currency, &beneficiary, &ROLE_BENEFICIARY), 100);
         assert_eq!(tokens.balance(&recipient), 0);
     }
 

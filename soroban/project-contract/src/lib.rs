@@ -13,6 +13,9 @@ use soroban_sdk::{
     TryFromVal, Val, Vec,
 };
 
+mod funded_cash;
+pub use funded_cash::FundedCashAllocation;
+
 #[contract]
 pub struct ProjectContract;
 
@@ -1440,8 +1443,8 @@ impl ProjectContract {
                 return Err(ContractError::InvalidInput);
             }
         }
-        storage.set(&policy_key, &CashWithdrawalFunding { asset, custody });
-        storage.set(&custody_key, &scope);
+        funded_cash::persist(&env, &policy_key, &CashWithdrawalFunding { asset, custody });
+        funded_cash::persist(&env, &custody_key, &scope);
         Ok(())
     }
 
@@ -1451,6 +1454,26 @@ impl ProjectContract {
         currency: String,
     ) -> Result<CashWithdrawalFunding, ContractError> {
         read_cash_withdrawal_funding(&env, project_id, &currency)
+    }
+
+    pub fn fund_cash_allowances(
+        env: Env, allocator: Address, project_id: u64, currency: String, source: Address,
+        vendor: Address, allocations: Vec<FundedCashAllocation>, reference: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        funded_cash::fund(&env, allocator, project_id, currency, source, vendor, allocations, reference)
+    }
+
+    pub fn claim_funded_cash(
+        env: Env, beneficiary: Address, project_id: u64, currency: String, amount: u64,
+        vendor: Address, reference: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        funded_cash::claim(&env, beneficiary, project_id, currency, amount, vendor, reference)
+    }
+
+    pub fn get_funded_cash_balance(
+        env: Env, project_id: u64, currency: String, claimant: Address, role: u32,
+    ) -> Result<u64, ContractError> {
+        funded_cash::balance(&env, project_id, &currency, &claimant, role)
     }
 
     /// Move the backing token and consume the claimant's allowance in one invocation.
@@ -1475,7 +1498,6 @@ impl ProjectContract {
             return Err(ContractError::InvalidInput);
         }
 
-        let storage_key = (Symbol::new(&env, CASH_ALLOWANCES_KEY), project_id, claimant.clone(), currency.clone());
         let storage = env.storage().persistent();
         let reference_key = (
             Symbol::new(&env, CASH_WITHDRAWAL_REFERENCE_KEY), project_id, claimant.clone(), reference.clone(),
@@ -1483,10 +1505,7 @@ impl ProjectContract {
         if storage.has(&reference_key) {
             return Err(ContractError::InvalidInput);
         }
-        let mut allowance: CashAllowance = storage.get(&storage_key).ok_or(ContractError::AllowanceNotFound)?;
-        check_expiry(&env, allowance.expiry)?;
-        allowance.amount = allowance.amount.checked_sub(amount).ok_or(ContractError::InsufficientFunds)?;
-        storage.set(&storage_key, &allowance);
+        funded_cash::debit(&env, project_id, &currency, &claimant, role, amount)?;
         storage.set(&reference_key, &true);
 
         funding.custody.require_auth();
