@@ -9,7 +9,7 @@
 
 #![no_std]
 use soroban_sdk::{
-    contract, contractimpl, contracttype, Address, BytesN, Env, IntoVal, String, Symbol,
+    contract, contractimpl, contracttype, token, Address, BytesN, Env, IntoVal, String, Symbol,
     TryFromVal, Val, Vec,
 };
 
@@ -21,6 +21,13 @@ pub struct ProjectContract;
 pub struct CashAllowance {
     pub amount: u64,
     pub expiry: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[contracttype]
+pub struct CashWithdrawalFunding {
+    pub asset: Address,
+    pub custody: Address,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -109,6 +116,9 @@ const ROLES_KEY: &str = "roles";
 const PAUSED_KEY: &str = "paused";
 const VERSION_KEY: &str = "version";
 const CASH_ALLOWANCES_KEY: &str = "cash";
+const CASH_WITHDRAWAL_FUNDING_KEY: &str = "cash_withdrawal_funding";
+const CASH_CUSTODY_SCOPE_KEY: &str = "cash_custody_scope";
+const CASH_WITHDRAWAL_REFERENCE_KEY: &str = "cash_withdrawal_ref";
 const ITEM_ALLOWANCES_KEY: &str = "items";
 const PAUSE_UNTIL_KEY: &str = "pause_until";
 const CONTRACT_ADMINS_KEY: &str = "contract_admins";
@@ -156,6 +166,20 @@ pub struct AllowanceClaimed {
     pub project_id: u64,
     pub allowee: Address,
     pub amount: u64,
+}
+
+#[contracttype]
+#[derive(Clone)]
+pub struct CashWithdrawal {
+    pub project_id: u64,
+    pub claimant: Address,
+    pub recipient: Address,
+    pub role: u32,
+    pub currency: String,
+    pub asset: Address,
+    pub custody: Address,
+    pub amount: u64,
+    pub reference: BytesN<32>,
 }
 
 #[contracttype]
@@ -1387,6 +1411,92 @@ impl ProjectContract {
         Ok(())
     }
 
+    /// Bind one funded project account and asset before either claimant role can withdraw.
+    pub fn set_cash_withdrawal_funding(
+        env: Env,
+        owner: Address,
+        project_id: u64,
+        currency: String,
+        asset: Address,
+        custody: Address,
+    ) -> Result<(), ContractError> {
+        require_owner(&env, &owner)?;
+        is_valid_currency_or_item(&env, &currency)?;
+        if project_id == 0 || asset == custody || custody == env.current_contract_address() {
+            return Err(ContractError::InvalidInput);
+        }
+        custody.require_auth();
+        let policy_key = (Symbol::new(&env, CASH_WITHDRAWAL_FUNDING_KEY), project_id, currency.clone());
+        let custody_key = (Symbol::new(&env, CASH_CUSTODY_SCOPE_KEY), asset.clone(), custody.clone());
+        let storage = env.storage().persistent();
+        let scope = (project_id, currency);
+        if let Some(bound_scope) = storage.get::<_, (u64, String)>(&custody_key) {
+            if bound_scope != scope {
+                return Err(ContractError::InvalidInput);
+            }
+        }
+        if let Some(existing) = storage.get::<_, CashWithdrawalFunding>(&policy_key) {
+            if existing.asset != asset || existing.custody != custody {
+                return Err(ContractError::InvalidInput);
+            }
+        }
+        storage.set(&policy_key, &CashWithdrawalFunding { asset, custody });
+        storage.set(&custody_key, &scope);
+        Ok(())
+    }
+
+    pub fn get_cash_withdrawal_funding(
+        env: Env,
+        project_id: u64,
+        currency: String,
+    ) -> Result<CashWithdrawalFunding, ContractError> {
+        read_cash_withdrawal_funding(&env, project_id, &currency)
+    }
+
+    /// Move the backing token and consume the claimant's allowance in one invocation.
+    pub fn withdraw_cash(
+        env: Env,
+        claimant: Address,
+        project_id: u64,
+        currency: String,
+        amount: u64,
+        recipient: Address,
+        role: u32,
+        reference: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        check_paused(&env)?;
+        if !matches!(role, ROLE_BENEFICIARY | ROLE_VENDOR) {
+            return Err(ContractError::InvalidRole);
+        }
+        require_role(&env, &claimant, &project_id, role)?;
+        is_valid_amount(amount)?;
+        let funding = read_cash_withdrawal_funding(&env, project_id, &currency)?;
+        if recipient == funding.custody || claimant == funding.custody {
+            return Err(ContractError::InvalidInput);
+        }
+
+        let storage_key = (Symbol::new(&env, CASH_ALLOWANCES_KEY), project_id, claimant.clone(), currency.clone());
+        let storage = env.storage().persistent();
+        let reference_key = (
+            Symbol::new(&env, CASH_WITHDRAWAL_REFERENCE_KEY), project_id, claimant.clone(), reference.clone(),
+        );
+        if storage.has(&reference_key) {
+            return Err(ContractError::InvalidInput);
+        }
+        let mut allowance: CashAllowance = storage.get(&storage_key).ok_or(ContractError::AllowanceNotFound)?;
+        check_expiry(&env, allowance.expiry)?;
+        allowance.amount = allowance.amount.checked_sub(amount).ok_or(ContractError::InsufficientFunds)?;
+        storage.set(&storage_key, &allowance);
+        storage.set(&reference_key, &true);
+
+        funding.custody.require_auth();
+        token::Client::new(&env, &funding.asset).transfer(&funding.custody, &recipient, &i128::from(amount));
+        env.events().publish((Symbol::new(&env, "cash_withdrawn"),), CashWithdrawal {
+            project_id, claimant, recipient, role, currency, asset: funding.asset, custody: funding.custody, amount, reference,
+        });
+        Ok(())
+    }
+
     // -- query functions --
     /// Gets a cash allowance.
     ///
@@ -1865,6 +1975,18 @@ fn require_owner(env: &Env, caller: &Address) -> Result<(), ContractError> {
     } else {
         Err(ContractError::Unauthorized)
     }
+}
+
+fn read_cash_withdrawal_funding(env: &Env, project_id: u64, currency: &String) -> Result<CashWithdrawalFunding, ContractError> {
+    is_valid_currency_or_item(env, currency)?;
+    let key = (Symbol::new(env, CASH_WITHDRAWAL_FUNDING_KEY), project_id, currency.clone());
+    let storage = env.storage().persistent();
+    let funding: CashWithdrawalFunding = storage.get(&key).ok_or(ContractError::AllowanceNotFound)?;
+    let custody_key = (Symbol::new(env, CASH_CUSTODY_SCOPE_KEY), funding.asset.clone(), funding.custody.clone());
+    if storage.get::<_, (u64, String)>(&custody_key) != Some((project_id, currency.clone())) {
+        return Err(ContractError::InvalidInput);
+    }
+    Ok(funding)
 }
 
 fn require_role(
