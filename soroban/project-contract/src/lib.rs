@@ -14,6 +14,11 @@ use soroban_sdk::{
 };
 
 mod funded_cash;
+mod payment_ledger;
+pub use payment_ledger::{
+    BalanceSource, Custody, LedgerBalance, LedgerEntry, LedgerPayout, LedgerPolicy, LedgerTotals,
+    NativeCustody, PayoutEvidence, PayoutInstruction, PayoutState,
+};
 pub use funded_cash::FundedCashAllocation;
 
 #[contract]
@@ -541,6 +546,7 @@ impl ProjectContract {
         currency: String,
         expiry: Option<u64>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
         require_role(&env, &caller, &project_id, ROLE_NGO)?;
         is_valid_amount(amount)?;
@@ -604,6 +610,7 @@ impl ProjectContract {
         amount: u64,
         vendor: Option<Address>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
         require_role(&env, &caller, &project_id, ROLE_BENEFICIARY)?;
         is_valid_currency_or_item(&env, &currency)?;
@@ -946,6 +953,7 @@ impl ProjectContract {
         project_id: u64,
         allowances: Vec<(Address, String, u64, Option<u64>)>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
         require_role(&env, &caller, &project_id, ROLE_NGO)?;
         is_valid_batch_len(allowances.len())?;
@@ -1095,6 +1103,7 @@ impl ProjectContract {
         project_id: u64,
         revocations: Vec<(Address, String)>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
         require_role(&env, &caller, &project_id, ROLE_NGO)?;
         is_valid_batch_len(revocations.len())?;
@@ -1136,6 +1145,7 @@ impl ProjectContract {
         currency: String,
         amount: u64,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
         require_role(&env, &caller, &project_id, ROLE_BENEFICIARY)?;
         is_valid_currency_or_item(&env, &currency)?;
@@ -1370,6 +1380,7 @@ impl ProjectContract {
         amount: u64,
     ) -> Result<(), ContractError> {
         let project_id = project_id.unwrap_or(1); // Default project ID is 1
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
 
         require_role(&env, &vendor, &project_id, ROLE_VENDOR)?;
@@ -1423,6 +1434,7 @@ impl ProjectContract {
         asset: Address,
         custody: Address,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         require_owner(&env, &owner)?;
         is_valid_currency_or_item(&env, &currency)?;
         if project_id == 0 || asset == custody || custody == env.current_contract_address() {
@@ -1460,6 +1472,7 @@ impl ProjectContract {
         env: Env, allocator: Address, project_id: u64, currency: String, source: Address,
         vendor: Address, allocations: Vec<FundedCashAllocation>, reference: BytesN<32>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         funded_cash::fund(&env, allocator, project_id, currency, source, vendor, allocations, reference)
     }
 
@@ -1467,6 +1480,7 @@ impl ProjectContract {
         env: Env, beneficiary: Address, project_id: u64, currency: String, amount: u64,
         vendor: Address, reference: BytesN<32>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         funded_cash::claim(&env, beneficiary, project_id, currency, amount, vendor, reference)
     }
 
@@ -1487,6 +1501,7 @@ impl ProjectContract {
         role: u32,
         reference: BytesN<32>,
     ) -> Result<(), ContractError> {
+        payment_ledger::require_legacy(&env, project_id)?;
         check_paused(&env)?;
         if !matches!(role, ROLE_BENEFICIARY | ROLE_VENDOR) {
             return Err(ContractError::InvalidRole);
@@ -1514,6 +1529,56 @@ impl ProjectContract {
             project_id, claimant, recipient, role, currency, asset: funding.asset, custody: funding.custody, amount, reference,
         });
         Ok(())
+    }
+
+    pub fn register_payment_ledger(env: Env, owner: Address, project_id: u64, policy: LedgerPolicy) -> Result<(), ContractError> {
+        payment_ledger::register(&env, &owner, project_id, policy)
+    }
+
+    pub fn post_ledger_entry(env: Env, caller: Address, project_id: u64, reference: BytesN<32>, entry: LedgerEntry) -> Result<(), ContractError> {
+        payment_ledger::post(&env, &caller, project_id, reference, entry)
+    }
+
+    pub fn reserve_ledger_payout(
+        env: Env, caller: Address, project_id: u64, reference: BytesN<32>, instruction: PayoutInstruction,
+    ) -> Result<(), ContractError> {
+        payment_ledger::reserve(&env, &caller, project_id, reference, instruction)
+    }
+
+    pub fn settle_ledger_payout(
+        env: Env, caller: Address, project_id: u64, reference: BytesN<32>, fee: u128, evidence: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        payment_ledger::conclude(&env, &caller, project_id, reference, evidence, payment_ledger::Disposition::External(fee))
+    }
+
+    pub fn release_ledger_payout(
+        env: Env, caller: Address, project_id: u64, reference: BytesN<32>, evidence: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        payment_ledger::conclude(&env, &caller, project_id, reference, evidence, payment_ledger::Disposition::Release)
+    }
+
+    pub fn pay_ledger_payout(
+        env: Env, caller: Address, project_id: u64, reference: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        payment_ledger::conclude(&env, &caller, project_id, reference.clone(), reference, payment_ledger::Disposition::Native)
+    }
+
+    pub fn get_ledger_policy(env: Env, project_id: u64) -> Result<LedgerPolicy, ContractError> {
+        payment_ledger::policy(&env, project_id)
+    }
+
+    pub fn get_ledger_balance(env: Env, project_id: u64, account: BytesN<32>) -> Result<LedgerBalance, ContractError> {
+        payment_ledger::policy(&env, project_id)?;
+        Ok(payment_ledger::balance(&env, project_id, &account))
+    }
+
+    pub fn get_ledger_totals(env: Env, project_id: u64) -> Result<LedgerTotals, ContractError> {
+        payment_ledger::policy(&env, project_id)?;
+        Ok(payment_ledger::totals(&env, project_id))
+    }
+
+    pub fn get_ledger_payout(env: Env, project_id: u64, reference: BytesN<32>) -> Result<LedgerPayout, ContractError> {
+        payment_ledger::payout(&env, project_id, &reference)
     }
 
     // -- query functions --
