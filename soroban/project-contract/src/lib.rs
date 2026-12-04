@@ -1554,7 +1554,13 @@ impl ProjectContract {
     pub fn release_ledger_payout(
         env: Env, caller: Address, project_id: u64, reference: BytesN<32>, evidence: BytesN<32>,
     ) -> Result<(), ContractError> {
-        payment_ledger::conclude(&env, &caller, project_id, reference, evidence, payment_ledger::Disposition::Release)
+        payment_ledger::conclude(&env, &caller, project_id, reference, evidence, payment_ledger::Disposition::Release(0))
+    }
+
+    pub fn release_ledger_payout_with_fee(
+        env: Env, caller: Address, project_id: u64, reference: BytesN<32>, fee: u128, evidence: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        payment_ledger::conclude(&env, &caller, project_id, reference, evidence, payment_ledger::Disposition::Release(fee))
     }
 
     pub fn pay_ledger_payout(
