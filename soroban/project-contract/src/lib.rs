@@ -1563,6 +1563,12 @@ impl ProjectContract {
         payment_ledger::conclude(&env, &caller, project_id, reference.clone(), reference, payment_ledger::Disposition::Native)
     }
 
+    pub fn withdraw_ledger_native(
+        env: Env, caller: Address, project_id: u64, reference: BytesN<32>, instruction: PayoutInstruction,
+    ) -> Result<(), ContractError> {
+        payment_ledger::withdraw_native(&env, &caller, project_id, reference, instruction)
+    }
+
     pub fn get_ledger_policy(env: Env, project_id: u64) -> Result<LedgerPolicy, ContractError> {
         payment_ledger::policy(&env, project_id)
     }
