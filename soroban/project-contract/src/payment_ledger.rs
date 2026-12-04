@@ -124,6 +124,20 @@ fn require_amount(amount: u128) -> Result<(), ContractError> {
     Ok(())
 }
 
+fn require_backing(env: &Env, custody: &Custody, totals: &LedgerTotals) -> Result<(), ContractError> {
+    if let Custody::Native(custody) = custody {
+        let committed = add(
+            add(totals.available, totals.allowance_reserved)?,
+            totals.project_reserved,
+        )?;
+        let balance = token::Client::new(env, &custody.token).balance(&custody.wallet);
+        if u128::try_from(balance).unwrap_or_default() < committed {
+            return Err(ContractError::InsufficientFunds);
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn require_legacy(env: &Env, project: u64) -> Result<(), ContractError> {
     if env.storage().persistent().has(&LedgerKey::Policy(project)) {
         return Err(ContractError::InvalidInput);
@@ -269,6 +283,7 @@ pub(crate) fn post(
     } else {
         let mut totals = totals(env, project);
         totals.available = add(totals.available, entry.amount)?;
+        require_backing(env, &policy.custody, &totals)?;
         persist(env, &LedgerKey::Totals(project), &totals);
         "allowance_allocated"
     };
@@ -339,6 +354,7 @@ pub(crate) fn reserve(
         persist(env, &LedgerKey::Account(project, account.clone()), &balance);
     } else {
         totals.project_reserved = add(totals.project_reserved, gross)?;
+        require_backing(env, &policy.custody, &totals)?;
     }
     persist(env, &LedgerKey::Totals(project), &totals);
     write_payout(
@@ -588,6 +604,8 @@ mod tests {
         let asset = env
             .register_stellar_asset_contract_v2(owner.clone())
             .address();
+        let token = token::Client::new(&env, &asset);
+        let issuer = token::StellarAssetClient::new(&env, &asset);
         client.initialize(&owner);
         client.register_payment_ledger(
             &owner,
@@ -602,16 +620,32 @@ mod tests {
                 }),
             },
         );
-        client.post_ledger_entry(
-            &allocator,
-            &9,
-            &id(&env, 1),
-            &LedgerEntry {
-                credit: id(&env, 2),
-                debit: BalanceSource::Project,
-                amount: 100,
-            },
-        );
+        let grant = LedgerEntry {
+            credit: id(&env, 2),
+            debit: BalanceSource::Project,
+            amount: 100,
+        };
+        assert!(client
+            .try_post_ledger_entry(&allocator, &9, &id(&env, 1), &grant)
+            .is_err());
+        assert_eq!(client.get_ledger_totals(&9), LedgerTotals::default());
+        issuer.mint(&custody, &100);
+        client.post_ledger_entry(&allocator, &9, &id(&env, 1), &grant);
+        assert!(client
+            .try_reserve_ledger_payout(
+                &allocator,
+                &9,
+                &id(&env, 4),
+                &PayoutInstruction {
+                    account: BalanceSource::Project,
+                    amount: 1,
+                    fee_limit: 0,
+                    destination: id(&env, 11),
+                    native_recipient: Some(recipient.clone()),
+                },
+            )
+            .is_err());
+        assert_eq!(client.get_ledger_totals(&9).project_reserved, 0);
         client.reserve_ledger_payout(
             &allocator,
             &9,
@@ -627,6 +661,7 @@ mod tests {
         assert!(client
             .try_settle_ledger_payout(&settler, &9, &id(&env, 3), &0, &id(&env, 12))
             .is_err());
+        token.burn(&custody, &100);
         assert!(client
             .try_pay_ledger_payout(&settler, &9, &id(&env, 3))
             .is_err());
@@ -634,10 +669,10 @@ mod tests {
             client.get_ledger_payout(&9, &id(&env, 3)).state,
             PayoutState::Reserved
         );
-        token::StellarAssetClient::new(&env, &asset).mint(&custody, &100);
+        issuer.mint(&custody, &100);
         client.pay_ledger_payout(&settler, &9, &id(&env, 3));
         client.pay_ledger_payout(&settler, &9, &id(&env, 3));
-        assert_eq!(token::Client::new(&env, &asset).balance(&recipient), 100);
+        assert_eq!(token.balance(&recipient), 100);
         assert_eq!(client.get_ledger_totals(&9), LedgerTotals::default());
     }
 }
