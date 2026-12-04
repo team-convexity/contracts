@@ -326,6 +326,16 @@ pub(crate) fn reserve(
     check_paused(env)?;
     let policy = policy(env, project)?;
     require_signer(caller, &policy.allocator)?;
+    reserve_authorized(env, project, reference, instruction, &policy)
+}
+
+fn reserve_authorized(
+    env: &Env,
+    project: u64,
+    reference: BytesN<32>,
+    instruction: PayoutInstruction,
+    policy: &LedgerPolicy,
+) -> Result<(), ContractError> {
     require_amount(instruction.amount)?;
     let gross = add(instruction.amount, instruction.fee_limit)?;
     require_amount(gross)?;
@@ -360,7 +370,7 @@ pub(crate) fn reserve(
     write_payout(
         env,
         project,
-        policy.asset,
+        policy.asset.clone(),
         reference,
         "payout_reserved",
         LedgerPayout {
@@ -389,6 +399,17 @@ pub(crate) fn conclude(
 ) -> Result<(), ContractError> {
     let policy = policy(env, project)?;
     require_signer(caller, &policy.settler)?;
+    conclude_authorized(env, project, reference, evidence, disposition, &policy)
+}
+
+fn conclude_authorized(
+    env: &Env,
+    project: u64,
+    reference: BytesN<32>,
+    evidence: BytesN<32>,
+    disposition: Disposition,
+    policy: &LedgerPolicy,
+) -> Result<(), ContractError> {
     let mut payout = payout(env, project, &reference)?;
     let (state, fee) = match disposition {
         Disposition::External(fee) => (PayoutState::Settled, fee),
@@ -433,7 +454,7 @@ pub(crate) fn conclude(
 
     if native {
         check_paused(env)?;
-        let Custody::Native(custody) = policy.custody else {
+        let Custody::Native(custody) = &policy.custody else {
             return Err(ContractError::InvalidInput);
         };
         let recipient = instruction
@@ -455,8 +476,26 @@ pub(crate) fn conclude(
     } else {
         "payout_released"
     };
-    write_payout(env, project, policy.asset, reference, event, payout);
+    write_payout(env, project, policy.asset.clone(), reference, event, payout);
     Ok(())
+}
+
+pub(crate) fn withdraw_native(
+    env: &Env,
+    caller: &Address,
+    project: u64,
+    reference: BytesN<32>,
+    instruction: PayoutInstruction,
+) -> Result<(), ContractError> {
+    check_paused(env)?;
+    let policy = policy(env, project)?;
+    require_signer(caller, &policy.settler)?;
+    if !matches!(instruction.account, BalanceSource::Account(_)) || instruction.native_recipient.is_none() {
+        return Err(ContractError::InvalidInput);
+    }
+    require_backing(env, &policy.custody, &totals(env, project))?;
+    reserve_authorized(env, project, reference.clone(), instruction, &policy)?;
+    conclude_authorized(env, project, reference.clone(), reference, Disposition::Native, &policy)
 }
 
 #[cfg(test)]
@@ -601,9 +640,9 @@ mod tests {
         let settler = Address::generate(&env);
         let custody = Address::generate(&env);
         let recipient = Address::generate(&env);
-        let asset = env
-            .register_stellar_asset_contract_v2(owner.clone())
-            .address();
+        let stellar_asset = env.register_stellar_asset_contract_v2(owner.clone());
+        stellar_asset.issuer().set_flag(soroban_sdk::testutils::IssuerFlags::RevocableFlag);
+        let asset = stellar_asset.address();
         let token = token::Client::new(&env, &asset);
         let issuer = token::StellarAssetClient::new(&env, &asset);
         client.initialize(&owner);
@@ -673,6 +712,39 @@ mod tests {
         client.pay_ledger_payout(&settler, &9, &id(&env, 3));
         client.pay_ledger_payout(&settler, &9, &id(&env, 3));
         assert_eq!(token.balance(&recipient), 100);
+        assert_eq!(client.get_ledger_totals(&9), LedgerTotals::default());
+
+        issuer.mint(&custody, &100);
+        client.post_ledger_entry(&allocator, &9, &id(&env, 5), &grant);
+        let direct = PayoutInstruction {
+            account: BalanceSource::Account(id(&env, 2)),
+            amount: 100,
+            fee_limit: 0,
+            destination: id(&env, 11),
+            native_recipient: Some(recipient.clone()),
+        };
+        let reference = id(&env, 6);
+        assert!(client.try_withdraw_ledger_native(&allocator, &9, &reference, &direct).is_err());
+        token.burn(&custody, &1);
+        assert!(client.try_withdraw_ledger_native(&settler, &9, &reference, &direct).is_err());
+        assert!(client.try_get_ledger_payout(&9, &reference).is_err());
+        let balance = client.get_ledger_balance(&9, &id(&env, 2));
+        assert_eq!((balance.available, balance.reserved), (100, 0));
+        issuer.mint(&custody, &1);
+        issuer.set_authorized(&recipient, &false);
+        assert!(client.try_withdraw_ledger_native(&settler, &9, &reference, &direct).is_err());
+        assert!(client.try_get_ledger_payout(&9, &reference).is_err());
+        let balance = client.get_ledger_balance(&9, &id(&env, 2));
+        assert_eq!((balance.available, balance.reserved), (100, 0));
+        issuer.set_authorized(&recipient, &true);
+        client.withdraw_ledger_native(&settler, &9, &reference, &direct);
+        client.withdraw_ledger_native(&settler, &9, &reference, &direct);
+        assert!(client.try_withdraw_ledger_native(&settler, &9, &reference, &PayoutInstruction {
+            amount: 99, ..direct
+        }).is_err());
+        assert_eq!(client.get_ledger_payout(&9, &reference).state, PayoutState::Settled);
+        assert_eq!(token.balance(&custody), 0);
+        assert_eq!(token.balance(&recipient), 200);
         assert_eq!(client.get_ledger_totals(&9), LedgerTotals::default());
     }
 }
