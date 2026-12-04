@@ -386,7 +386,7 @@ fn reserve_authorized(
 pub(crate) enum Disposition {
     External(u128),
     Native,
-    Release,
+    Release(u128),
 }
 
 pub(crate) fn conclude(
@@ -414,12 +414,15 @@ fn conclude_authorized(
     let (state, fee) = match disposition {
         Disposition::External(fee) => (PayoutState::Settled, fee),
         Disposition::Native => (PayoutState::Settled, 0),
-        Disposition::Release => (PayoutState::Released, 0),
+        Disposition::Release(fee) => (PayoutState::Released, fee),
     };
     let settle = state == PayoutState::Settled;
     let native = matches!(disposition, Disposition::Native);
     let instruction = &payout.instruction;
-    if fee > instruction.fee_limit || (settle && instruction.native_recipient.is_some() != native) {
+    if fee > instruction.fee_limit
+        || (settle && instruction.native_recipient.is_some() != native)
+        || (!settle && fee != 0 && matches!(&policy.custody, Custody::Native(_)))
+    {
         return Err(ContractError::InvalidInput);
     }
     if payout.state != PayoutState::Reserved {
@@ -437,7 +440,7 @@ fn conclude_authorized(
     let unused = if settle {
         instruction.fee_limit - fee
     } else {
-        gross
+        gross - fee
     };
     let mut totals = totals(env, project);
     if let BalanceSource::Account(account) = &instruction.account {
@@ -628,6 +631,63 @@ mod tests {
                 ..LedgerTotals::default()
             }
         );
+    }
+
+    #[test]
+    fn failed_external_payment_returns_principal_and_debits_only_verified_fee() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let client = ProjectContractClient::new(&env, &env.register(ProjectContract, ()));
+        let owner = Address::generate(&env);
+        let allocator = Address::generate(&env);
+        let settler = Address::generate(&env);
+        let account = id(&env, 1);
+        let reference = id(&env, 3);
+        let proof = id(&env, 4);
+        client.initialize(&owner);
+        client.register_payment_ledger(
+            &owner,
+            &9,
+            &LedgerPolicy {
+                asset: id(&env, 10),
+                allocator: allocator.clone(),
+                settler: settler.clone(),
+                custody: Custody::External,
+            },
+        );
+        client.post_ledger_entry(
+            &allocator,
+            &9,
+            &id(&env, 2),
+            &LedgerEntry {
+                credit: account.clone(),
+                debit: BalanceSource::Project,
+                amount: 100,
+            },
+        );
+        let instruction = PayoutInstruction {
+            account: BalanceSource::Account(account.clone()),
+            amount: 90,
+            fee_limit: 10,
+            destination: id(&env, 11),
+            native_recipient: None,
+        };
+        client.reserve_ledger_payout(&allocator, &9, &reference, &instruction);
+        assert!(client.try_release_ledger_payout_with_fee(&allocator, &9, &reference, &3, &proof).is_err());
+        assert!(client.try_release_ledger_payout_with_fee(&settler, &9, &reference, &11, &proof).is_err());
+        assert_eq!(client.get_ledger_balance(&9, &account).reserved, 100);
+
+        client.release_ledger_payout_with_fee(&settler, &9, &reference, &3, &proof);
+        client.release_ledger_payout_with_fee(&settler, &9, &reference, &3, &proof);
+        assert!(client.try_release_ledger_payout(&settler, &9, &reference, &proof).is_err());
+        assert!(client.try_release_ledger_payout_with_fee(&settler, &9, &reference, &4, &proof).is_err());
+        assert!(client.try_settle_ledger_payout(&settler, &9, &reference, &3, &proof).is_err());
+        assert_eq!(
+            client.get_ledger_payout(&9, &reference),
+            LedgerPayout { instruction, state: PayoutState::Released, fee: 3, evidence: PayoutEvidence::Verified(proof) },
+        );
+        assert_eq!(client.get_ledger_balance(&9, &account), LedgerBalance { available: 97, reserved: 0 });
+        assert_eq!(client.get_ledger_totals(&9), LedgerTotals { available: 97, ..LedgerTotals::default() });
     }
 
     #[test]
