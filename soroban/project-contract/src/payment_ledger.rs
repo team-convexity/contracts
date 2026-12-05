@@ -95,6 +95,7 @@ enum LedgerKey {
     Migration(u64),
     MigrationBatch(u64, u32),
     MigrationCustody(u64),
+    MigrationPoolFloor(u64),
 }
 
 #[contracttype]
