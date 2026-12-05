@@ -1,6 +1,8 @@
 use soroban_sdk::{contracttype, token, Address, BytesN, Env, Symbol};
 
-use crate::{check_paused, funded_cash::persist, require_owner, ContractError};
+use crate::{check_paused, funded_cash::persist, require_owner, ContractError, CASH_CUSTODY_SCOPE_KEY};
+
+pub(crate) mod migration;
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -90,6 +92,8 @@ enum LedgerKey {
     Totals(u64),
     Operation(u64, BytesN<32>),
     PayoutSpent(u64, BytesN<32>),
+    Migration(u64),
+    MigrationBatch(u64, u32),
 }
 
 #[contracttype]
@@ -153,6 +157,17 @@ pub(crate) fn policy(env: &Env, project: u64) -> Result<LedgerPolicy, ContractEr
         .ok_or(ContractError::InvalidProjectId)
 }
 
+fn active_policy(env: &Env, project: u64) -> Result<LedgerPolicy, ContractError> {
+    migration::require_complete(env, project)?;
+    policy(env, project)
+}
+
+pub(crate) fn native_custody_is_bound(env: &Env, token: &Address, wallet: &Address) -> bool {
+    env.storage()
+        .persistent()
+        .has(&LedgerKey::Custody(token.clone(), wallet.clone()))
+}
+
 pub(crate) fn register(
     env: &Env,
     owner: &Address,
@@ -160,6 +175,11 @@ pub(crate) fn register(
     new: LedgerPolicy,
 ) -> Result<(), ContractError> {
     require_owner(env, owner)?;
+    migration::require_complete(env, project)?;
+    register_policy(env, project, new)
+}
+
+fn register_policy(env: &Env, project: u64, new: LedgerPolicy) -> Result<(), ContractError> {
     if project == 0 || new.allocator == new.settler {
         return Err(ContractError::InvalidInput);
     }
@@ -174,6 +194,16 @@ pub(crate) fn register(
     } else if let Custody::Native(custody) = &new.custody {
         if custody.token == custody.wallet || custody.wallet == env.current_contract_address() {
             return Err(ContractError::InvalidInput);
+        }
+        let legacy_key = (
+            Symbol::new(env, CASH_CUSTODY_SCOPE_KEY),
+            custody.token.clone(),
+            custody.wallet.clone(),
+        );
+        if let Some((legacy_project, _)) = storage.get::<_, (u64, soroban_sdk::String)>(&legacy_key) {
+            if legacy_project != project {
+                return Err(ContractError::InvalidInput);
+            }
         }
         custody.wallet.require_auth();
         let binding = LedgerKey::Custody(custody.token.clone(), custody.wallet.clone());
@@ -257,7 +287,7 @@ pub(crate) fn post(
     entry: LedgerEntry,
 ) -> Result<(), ContractError> {
     check_paused(env)?;
-    let policy = policy(env, project)?;
+    let policy = active_policy(env, project)?;
     require_signer(caller, &policy.allocator)?;
     require_amount(entry.amount)?;
 
@@ -329,7 +359,7 @@ pub(crate) fn reserve(
     instruction: PayoutInstruction,
 ) -> Result<(), ContractError> {
     check_paused(env)?;
-    let policy = policy(env, project)?;
+    let policy = active_policy(env, project)?;
     require_signer(caller, &policy.allocator)?;
     reserve_authorized(env, project, reference, instruction, &policy)
 }
@@ -404,7 +434,7 @@ pub(crate) fn conclude(
     evidence: BytesN<32>,
     disposition: Disposition,
 ) -> Result<(), ContractError> {
-    let policy = policy(env, project)?;
+    let policy = active_policy(env, project)?;
     require_signer(caller, &policy.settler)?;
     conclude_authorized(env, project, reference, evidence, disposition, &policy)
 }
@@ -507,7 +537,7 @@ pub(crate) fn withdraw_native(
     instruction: PayoutInstruction,
 ) -> Result<(), ContractError> {
     check_paused(env)?;
-    let policy = policy(env, project)?;
+    let policy = active_policy(env, project)?;
     require_signer(caller, &policy.settler)?;
     if !matches!(instruction.account, BalanceSource::Account(_)) || instruction.native_recipient.is_none() {
         return Err(ContractError::InvalidInput);
