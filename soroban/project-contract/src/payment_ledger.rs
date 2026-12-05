@@ -94,6 +94,7 @@ enum LedgerKey {
     PayoutSpent(u64, BytesN<32>),
     Migration(u64),
     MigrationBatch(u64, u32),
+    MigrationCustody(u64),
 }
 
 #[contracttype]
