@@ -1552,6 +1552,15 @@ impl ProjectContract {
         payment_ledger::migration::begin_custody_migration(&env, &owner, project_id, policy, currency, source)
     }
 
+    pub fn begin_ledger_pool_migration(
+        env: Env, owner: Address, project_id: u64, policy: LedgerPolicy, currency: String,
+        source: Address, minimum_remaining: u128,
+    ) -> Result<(), ContractError> {
+        payment_ledger::migration::begin_pool_migration(
+            &env, &owner, project_id, policy, currency, source, minimum_remaining,
+        )
+    }
+
     pub fn plan_ledger_migration(
         env: Env, owner: Address, project_id: u64, plan: LedgerMigrationPlan,
     ) -> Result<(), ContractError> {
@@ -1572,6 +1581,10 @@ impl ProjectContract {
         env: Env, owner: Address, project_id: u64, source_units: u128,
     ) -> Result<(), ContractError> {
         payment_ledger::migration::finish_custody_migration(&env, &owner, project_id, source_units)
+    }
+
+    pub fn finish_ledger_pool_migration(env: Env, owner: Address, project_id: u64) -> Result<(), ContractError> {
+        payment_ledger::migration::finish_pool_migration(&env, &owner, project_id)
     }
 
     pub fn get_ledger_migration(env: Env, project_id: u64) -> Result<LedgerMigration, ContractError> {

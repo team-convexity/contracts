@@ -2,9 +2,11 @@ use soroban_sdk::{contracttype, token, Address, Bytes, BytesN, Env, String, Symb
 
 use super::{
     add, policy, record_entry, register_policy, require_amount, require_backing, require_signer,
-    totals, BalanceSource, Custody, LedgerBalance, LedgerEntry, LedgerKey, LedgerPolicy, Operation, VERSION,
+    totals, BalanceSource, Custody, LedgerBalance, LedgerEntry, LedgerKey, LedgerPolicy, NativeCustody, Operation, VERSION,
 };
-use crate::{funded_cash::persist, read_cash_withdrawal_funding, require_owner, ContractError, MAX_BATCH_LEN};
+use crate::{
+    funded_cash::persist, read_cash_withdrawal_funding, require_owner, ContractError, CASH_CUSTODY_SCOPE_KEY, MAX_BATCH_LEN,
+};
 
 #[contracttype]
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,11 +105,17 @@ pub(crate) fn read_custody(env: &Env, project: u64) -> Option<LedgerMigrationCus
 fn persist_progress(env: &Env, project: u64, state: &LedgerMigration) {
     persist(env, &LedgerKey::Migration(project), state);
     let storage = env.storage().persistent();
-    let custody_key = LedgerKey::MigrationCustody(project);
-    if storage.has(&custody_key) {
+    for key in [LedgerKey::MigrationCustody(project), LedgerKey::MigrationPoolFloor(project)] {
+        if !storage.has(&key) {
+            continue;
+        }
         let lifetime = env.storage().max_ttl();
-        storage.extend_ttl(&custody_key, lifetime / 2, lifetime);
+        storage.extend_ttl(&key, lifetime / 2, lifetime);
     }
+}
+
+fn pool_floor(env: &Env, project: u64) -> Option<u128> {
+    env.storage().persistent().get(&LedgerKey::MigrationPoolFloor(project))
 }
 
 pub(super) fn require_complete(env: &Env, project: u64) -> Result<(), ContractError> {
@@ -123,7 +131,7 @@ pub(crate) fn begin(
     project: u64,
     new: LedgerPolicy,
 ) -> Result<(), ContractError> {
-    begin_with_source(env, owner, project, new, None)
+    begin_with_source(env, owner, project, new, None, None)
 }
 
 pub(crate) fn begin_custody_migration(
@@ -145,7 +153,31 @@ pub(crate) fn begin_custody_migration(
     }
     begin_with_source(env, owner, project, new, Some(LedgerMigrationCustody {
         currency, source, moved: None,
-    }))
+    }), None)
+}
+
+pub(crate) fn begin_pool_migration(
+    env: &Env, owner: &Address, project: u64, new: LedgerPolicy, currency: String,
+    source: Address, minimum_remaining: u128,
+) -> Result<(), ContractError> {
+    let Custody::Native(destination) = &new.custody else {
+        return Err(ContractError::InvalidInput);
+    };
+    let dedicated = (Symbol::new(env, CASH_CUSTODY_SCOPE_KEY), destination.token.clone(), source.clone());
+    if (currency != String::from_str(env, "USDC") && currency != String::from_str(env, "ChatsUSDC"))
+        || source == destination.wallet || &source == owner || source == new.allocator || source == new.settler
+        || source == destination.token || source == env.current_contract_address()
+        || super::native_custody_is_bound(env, &destination.token, &source)
+        || env.storage().persistent().has(&dedicated)
+        || read_cash_withdrawal_funding(env, project, &currency).is_ok()
+        || minimum_remaining > i128::MAX as u128
+    {
+        return Err(ContractError::InvalidInput);
+    }
+    source.require_auth();
+    begin_with_source(env, owner, project, new, Some(LedgerMigrationCustody {
+        currency, source, moved: None,
+    }), Some(minimum_remaining))
 }
 
 fn begin_with_source(
@@ -154,6 +186,7 @@ fn begin_with_source(
     project: u64,
     new: LedgerPolicy,
     source: Option<LedgerMigrationCustody>,
+    floor: Option<u128>,
 ) -> Result<(), ContractError> {
     require_owner(env, owner)?;
     if owner == &new.allocator || owner == &new.settler {
@@ -175,7 +208,7 @@ fn begin_with_source(
             (None, None) => true,
             _ => false,
         };
-        return if policy(env, project)? == new && matches_source {
+        return if policy(env, project)? == new && matches_source && pool_floor(env, project) == floor {
             Ok(())
         } else {
             Err(ContractError::InvalidInput)
@@ -197,6 +230,9 @@ fn begin_with_source(
     };
     if let Some(source) = source {
         persist(env, &LedgerKey::MigrationCustody(project), &source);
+    }
+    if let Some(floor) = floor {
+        persist(env, &LedgerKey::MigrationPoolFloor(project), &floor);
     }
     persist_progress(env, project, &state);
     env.events().publish(
@@ -371,24 +407,45 @@ pub(crate) fn append(
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+enum CustodyTransfer {
+    None,
+    Dedicated(u128),
+    Shared,
+}
+
 pub(crate) fn finish(env: &Env, owner: &Address, project: u64) -> Result<(), ContractError> {
-    finish_with_custody(env, owner, project, None)
+    finish_with_custody(env, owner, project, CustodyTransfer::None)
 }
 
 pub(crate) fn finish_custody_migration(
     env: &Env, owner: &Address, project: u64, source_units: u128,
 ) -> Result<(), ContractError> {
-    finish_with_custody(env, owner, project, Some(source_units))
+    finish_with_custody(env, owner, project, CustodyTransfer::Dedicated(source_units))
+}
+
+pub(crate) fn finish_pool_migration(env: &Env, owner: &Address, project: u64) -> Result<(), ContractError> {
+    finish_with_custody(env, owner, project, CustodyTransfer::Shared)
 }
 
 fn finish_with_custody(
-    env: &Env, owner: &Address, project: u64, source_units: Option<u128>,
+    env: &Env, owner: &Address, project: u64, transfer: CustodyTransfer,
 ) -> Result<(), ContractError> {
     require_owner(env, owner)?;
     let mut state = read(env, project)?;
     let bound = policy(env, project)?;
     bound.allocator.require_auth();
     let custody = read_custody(env, project);
+    let floor = pool_floor(env, project);
+    let LedgerMigrationTerms::Planned(plan) = &state.plan else {
+        return Err(ContractError::InvalidInput);
+    };
+    let source_units = match (transfer, floor) {
+        (CustodyTransfer::None, None) => None,
+        (CustodyTransfer::Dedicated(units), None) => Some(units),
+        (CustodyTransfer::Shared, Some(_)) => Some(plan.amount),
+        _ => return Err(ContractError::InvalidInput),
+    };
     if custody.is_some() != source_units.is_some() {
         return Err(ContractError::InvalidInput);
     }
@@ -399,9 +456,6 @@ fn finish_with_custody(
             Err(ContractError::InvalidInput)
         };
     }
-    let LedgerMigrationTerms::Planned(plan) = &state.plan else {
-        return Err(ContractError::InvalidInput);
-    };
     let project_totals = totals(env, project);
     if state.remaining != empty(env)
         || state.imported_accounts != plan.accounts
@@ -416,11 +470,25 @@ fn finish_with_custody(
         let Custody::Native(destination) = &bound.custody else {
             return Err(ContractError::InvalidInput);
         };
-        let legacy = read_cash_withdrawal_funding(env, project, &custody.currency)?;
-        if legacy.custody != custody.source || legacy.asset != destination.token || custody.moved.is_some() {
+        if custody.moved.is_some() {
             return Err(ContractError::InvalidInput);
         }
-        move_custody(env, project, &mut custody, destination, plan, amount)?;
+        if floor.is_some() {
+            let dedicated = (
+                Symbol::new(env, CASH_CUSTODY_SCOPE_KEY), destination.token.clone(), custody.source.clone(),
+            );
+            if super::native_custody_is_bound(env, &destination.token, &custody.source)
+                || env.storage().persistent().has(&dedicated)
+            {
+                return Err(ContractError::InvalidInput);
+            }
+        } else {
+            let legacy = read_cash_withdrawal_funding(env, project, &custody.currency)?;
+            if legacy.custody != custody.source || legacy.asset != destination.token {
+                return Err(ContractError::InvalidInput);
+            }
+        }
+        move_custody(env, project, &mut custody, destination, plan, amount, floor)?;
     }
     require_backing(env, &bound.custody, &project_totals)?;
     state.complete = true;
@@ -437,19 +505,22 @@ fn finish_with_custody(
 }
 
 fn move_custody(
-    env: &Env, project: u64, custody: &mut LedgerMigrationCustody, destination: &super::NativeCustody,
-    plan: &LedgerMigrationPlan, units: u128,
+    env: &Env, project: u64, custody: &mut LedgerMigrationCustody, destination: &NativeCustody,
+    plan: &LedgerMigrationPlan, units: u128, floor: Option<u128>,
 ) -> Result<(), ContractError> {
     let amount = i128::try_from(units).map_err(|_| ContractError::InvalidInput)?;
     let token = token::Client::new(env, &destination.token);
-    if units < plan.amount || token.balance(&custody.source) != amount {
+    let before = token.balance(&custody.source);
+    let remaining = before.checked_sub(amount).ok_or(ContractError::InsufficientFunds)?;
+    let minimum = floor.unwrap_or(0) as i128;
+    if units < plan.amount || remaining < minimum || (floor.is_none() && remaining != 0) {
         return Err(ContractError::InsufficientFunds);
     }
     custody.source.require_auth();
     if amount > 0 {
         let previous = token.balance(&destination.wallet);
         token.transfer(&custody.source, &destination.wallet, &amount);
-        if token.balance(&custody.source) != 0
+        if token.balance(&custody.source) != remaining
             || token.balance(&destination.wallet).checked_sub(previous) != Some(amount)
         {
             return Err(ContractError::StorageCorruption);
@@ -814,6 +885,79 @@ mod tests {
         client.finish_ledger_custody_migration(&owner, &project, &0);
         assert!(client.get_ledger_migration(&project).complete);
         assert_eq!(client.get_ledger_migration_custody(&project).unwrap().moved, Some(0));
+    }
+
+    #[test]
+    fn moves_only_the_imported_share_and_enforces_the_other_projects_balance() {
+        let env = Env::default();
+        let (client, owner, mut policy) = setup(&env);
+        let project = 43_u64;
+        let source = Address::generate(&env);
+        let destination = Address::generate(&env);
+        let ngo = Address::generate(&env);
+        let recipient = Address::generate(&env);
+        let asset = env.register_stellar_asset_contract_v2(owner.clone()).address();
+        let issuer = token::StellarAssetClient::new(&env, &asset);
+        let token = token::Client::new(&env, &asset);
+        let currency = String::from_str(&env, "USDC");
+        policy.custody = Custody::Native(NativeCustody { token: asset, wallet: destination.clone() });
+        client.add_role(&owner, &project, &ROLE_NGO, &ngo);
+        client.allocate_cash_allowance(&ngo, &project, &recipient, &75, &currency, &None);
+
+        let begin = MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "begin_ledger_pool_migration",
+            args: (owner.clone(), project, policy.clone(), currency.clone(), source.clone(), 25_u128).into_val(&env),
+            sub_invokes: &[],
+        };
+        env.mock_auths(&[
+            MockAuth { address: &owner, invoke: &begin },
+            MockAuth { address: &policy.allocator, invoke: &begin },
+            MockAuth { address: &destination, invoke: &begin },
+        ]);
+        assert!(client.try_begin_ledger_pool_migration(&owner, &project, &policy, &currency, &source, &25).is_err());
+        env.mock_all_auths();
+        client.begin_ledger_pool_migration(&owner, &project, &policy, &currency, &source, &25);
+        assert!(client.try_begin_ledger_pool_migration(&owner, &project, &policy, &currency, &source, &24).is_err());
+        assert!(client.try_begin_ledger_migration(&owner, &project, &policy).is_err());
+        assert!(client.try_allocate_cash_allowance(&ngo, &project, &recipient, &1, &currency, &None).is_err());
+
+        let row = LedgerMigrationEntry { account: id(&env, 1), amount: 75 };
+        let plan = LedgerMigrationPlan {
+            source_digest: id(&env, 2),
+            root: entry_commitment(&env, project, 0, &row, &empty(&env)),
+            accounts: 1,
+            amount: row.amount,
+        };
+        client.plan_ledger_migration(&owner, &project, &plan);
+        client.append_ledger_migration(&policy.allocator, &project, &0, &vec![&env, row.clone()], &empty(&env));
+        issuer.mint(&destination, &100);
+        issuer.mint(&source, &99);
+        assert!(client.try_finish_ledger_migration(&owner, &project).is_err());
+        assert!(client.try_finish_ledger_custody_migration(&owner, &project, &99).is_err());
+        assert!(client.try_finish_ledger_pool_migration(&owner, &project).is_err());
+        assert_eq!((token.balance(&source), token.balance(&destination)), (99, 100));
+        assert!(!client.get_ledger_migration(&project).complete);
+        issuer.mint(&source, &3);
+
+        let finish = MockAuthInvoke {
+            contract: &client.address,
+            fn_name: "finish_ledger_pool_migration",
+            args: (owner.clone(), project).into_val(&env),
+            sub_invokes: &[],
+        };
+        env.mock_auths(&[
+            MockAuth { address: &owner, invoke: &finish },
+            MockAuth { address: &policy.allocator, invoke: &finish },
+        ]);
+        assert!(client.try_finish_ledger_pool_migration(&owner, &project).is_err());
+        assert_eq!((token.balance(&source), token.balance(&destination)), (102, 100));
+        env.mock_all_auths();
+        client.finish_ledger_pool_migration(&owner, &project);
+        client.finish_ledger_pool_migration(&owner, &project);
+        assert_eq!((token.balance(&source), token.balance(&destination)), (27, 175));
+        assert_eq!(client.get_ledger_balance(&project, &row.account).available, 75);
+        assert_eq!(client.get_ledger_migration_custody(&project).unwrap().moved, Some(75));
     }
 
     #[test]
