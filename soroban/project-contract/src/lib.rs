@@ -19,6 +19,7 @@ pub use payment_ledger::{
     BalanceSource, Custody, LedgerBalance, LedgerEntry, LedgerPayout, LedgerPolicy, LedgerTotals,
     NativeCustody, PayoutEvidence, PayoutInstruction, PayoutState,
 };
+pub use payment_ledger::migration::{LedgerMigration, LedgerMigrationEntry, LedgerMigrationPlan, LedgerMigrationTerms};
 pub use funded_cash::FundedCashAllocation;
 
 #[contract]
@@ -1437,7 +1438,9 @@ impl ProjectContract {
         payment_ledger::require_legacy(&env, project_id)?;
         require_owner(&env, &owner)?;
         is_valid_currency_or_item(&env, &currency)?;
-        if project_id == 0 || asset == custody || custody == env.current_contract_address() {
+        if project_id == 0 || asset == custody || custody == env.current_contract_address()
+            || payment_ledger::native_custody_is_bound(&env, &asset, &custody)
+        {
             return Err(ContractError::InvalidInput);
         }
         custody.require_auth();
@@ -1533,6 +1536,32 @@ impl ProjectContract {
 
     pub fn register_payment_ledger(env: Env, owner: Address, project_id: u64, policy: LedgerPolicy) -> Result<(), ContractError> {
         payment_ledger::register(&env, &owner, project_id, policy)
+    }
+
+    pub fn begin_ledger_migration(
+        env: Env, owner: Address, project_id: u64, policy: LedgerPolicy,
+    ) -> Result<(), ContractError> {
+        payment_ledger::migration::begin(&env, &owner, project_id, policy)
+    }
+
+    pub fn plan_ledger_migration(
+        env: Env, owner: Address, project_id: u64, plan: LedgerMigrationPlan,
+    ) -> Result<(), ContractError> {
+        payment_ledger::migration::plan(&env, &owner, project_id, plan)
+    }
+
+    pub fn append_ledger_migration(
+        env: Env, allocator: Address, project_id: u64, start: u32, entries: Vec<LedgerMigrationEntry>, next: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        payment_ledger::migration::append(&env, &allocator, project_id, start, entries, next)
+    }
+
+    pub fn finish_ledger_migration(env: Env, owner: Address, project_id: u64) -> Result<(), ContractError> {
+        payment_ledger::migration::finish(&env, &owner, project_id)
+    }
+
+    pub fn get_ledger_migration(env: Env, project_id: u64) -> Result<LedgerMigration, ContractError> {
+        payment_ledger::migration::read(&env, project_id)
     }
 
     pub fn post_ledger_entry(env: Env, caller: Address, project_id: u64, reference: BytesN<32>, entry: LedgerEntry) -> Result<(), ContractError> {
