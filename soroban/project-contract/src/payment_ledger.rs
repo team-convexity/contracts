@@ -89,6 +89,7 @@ enum LedgerKey {
     Account(u64, BytesN<32>),
     Totals(u64),
     Operation(u64, BytesN<32>),
+    PayoutSpent(u64, BytesN<32>),
 }
 
 #[contracttype]
@@ -304,16 +305,20 @@ fn write_payout(
     reference: BytesN<32>,
     event: &str,
     payout: LedgerPayout,
+    partial_spent: Option<u128>,
 ) {
     persist(
         env,
         &LedgerKey::Operation(project, reference.clone()),
         &Operation::Payout(payout.clone()),
     );
-    env.events().publish(
-        (Symbol::new(env, event), VERSION, project),
-        (asset, reference, payout),
-    );
+    let topics = (Symbol::new(env, event), VERSION, project);
+    if let Some(spent) = partial_spent {
+        persist(env, &LedgerKey::PayoutSpent(project, reference.clone()), &spent);
+        env.events().publish(topics, (asset, reference, (payout, spent)));
+    } else {
+        env.events().publish(topics, (asset, reference, payout));
+    }
 }
 
 pub(crate) fn reserve(
@@ -379,12 +384,14 @@ fn reserve_authorized(
             fee: 0,
             evidence: PayoutEvidence::Pending,
         },
+        None,
     );
     Ok(())
 }
 
 pub(crate) enum Disposition {
     External(u128),
+    PartialExternal { spent: u128, fee: u128 },
     Native,
     Release(u128),
 }
@@ -411,14 +418,18 @@ fn conclude_authorized(
     policy: &LedgerPolicy,
 ) -> Result<(), ContractError> {
     let mut payout = payout(env, project, &reference)?;
-    let (state, fee) = match disposition {
-        Disposition::External(fee) => (PayoutState::Settled, fee),
-        Disposition::Native => (PayoutState::Settled, 0),
-        Disposition::Release(fee) => (PayoutState::Released, fee),
+    let instruction = &payout.instruction;
+    let (state, fee, spent, partial_spent) = match disposition {
+        Disposition::External(fee) => (PayoutState::Settled, fee, instruction.amount, None),
+        Disposition::PartialExternal { spent, fee } if 0 < spent && spent < instruction.amount => {
+            (PayoutState::Settled, fee, spent, Some(spent))
+        }
+        Disposition::PartialExternal { .. } => return Err(ContractError::InvalidInput),
+        Disposition::Native => (PayoutState::Settled, 0, instruction.amount, None),
+        Disposition::Release(fee) => (PayoutState::Released, fee, 0, None),
     };
     let settle = state == PayoutState::Settled;
     let native = matches!(disposition, Disposition::Native);
-    let instruction = &payout.instruction;
     if fee > instruction.fee_limit
         || (settle && instruction.native_recipient.is_some() != native)
         || (!settle && fee != 0 && matches!(&policy.custody, Custody::Native(_)))
@@ -426,9 +437,13 @@ fn conclude_authorized(
         return Err(ContractError::InvalidInput);
     }
     if payout.state != PayoutState::Reserved {
+        let recorded_spent: Option<u128> = env.storage().persistent().get(
+            &LedgerKey::PayoutSpent(project, reference.clone()),
+        );
         return if payout.state == state
             && payout.fee == fee
             && payout.evidence == PayoutEvidence::Verified(evidence)
+            && recorded_spent == partial_spent
         {
             Ok(())
         } else {
@@ -437,11 +452,7 @@ fn conclude_authorized(
     }
 
     let gross = add(instruction.amount, instruction.fee_limit)?;
-    let unused = if settle {
-        instruction.fee_limit - fee
-    } else {
-        gross - fee
-    };
+    let unused = gross - spent - fee;
     let mut totals = totals(env, project);
     if let BalanceSource::Account(account) = &instruction.account {
         let mut balance = balance(env, project, account);
@@ -452,6 +463,9 @@ fn conclude_authorized(
         persist(env, &LedgerKey::Account(project, account.clone()), &balance);
     } else {
         totals.project_reserved = subtract(totals.project_reserved, gross)?;
+    }
+    if partial_spent.is_some() {
+        require_backing(env, &policy.custody, &totals)?;
     }
     persist(env, &LedgerKey::Totals(project), &totals);
 
@@ -474,12 +488,14 @@ fn conclude_authorized(
     payout.state = state;
     payout.fee = fee;
     payout.evidence = PayoutEvidence::Verified(evidence);
-    let event = if settle {
+    let event = if partial_spent.is_some() {
+        "payout_partially_settled"
+    } else if settle {
         "payout_settled"
     } else {
         "payout_released"
     };
-    write_payout(env, project, policy.asset.clone(), reference, event, payout);
+    write_payout(env, project, policy.asset.clone(), reference, event, payout, partial_spent);
     Ok(())
 }
 
@@ -688,6 +704,66 @@ mod tests {
         );
         assert_eq!(client.get_ledger_balance(&9, &account), LedgerBalance { available: 97, reserved: 0 });
         assert_eq!(client.get_ledger_totals(&9), LedgerTotals { available: 97, ..LedgerTotals::default() });
+    }
+
+    #[test]
+    fn partial_settlement_restores_only_backed_funds_to_the_original_allowance() {
+        let env = Env::default();
+        env.mock_all_auths();
+        let contract = env.register(ProjectContract, ());
+        let client = ProjectContractClient::new(&env, &contract);
+        let owner = Address::generate(&env);
+        let allocator = Address::generate(&env);
+        let settler = Address::generate(&env);
+        let wallet = Address::generate(&env);
+        let asset = env.register_stellar_asset_contract_v2(owner.clone()).address();
+        let issuer = token::StellarAssetClient::new(&env, &asset);
+        let reference = id(&env, 4);
+        let evidence = id(&env, 5);
+        let account = id(&env, 1);
+        client.initialize(&owner);
+        client.register_payment_ledger(&owner, &9, &LedgerPolicy {
+            asset: id(&env, 6),
+            allocator: allocator.clone(),
+            settler: settler.clone(),
+            custody: Custody::Native(NativeCustody { token: asset.clone(), wallet: wallet.clone() }),
+        });
+        issuer.mint(&wallet, &120);
+        client.post_ledger_entry(&allocator, &9, &id(&env, 2), &LedgerEntry {
+            credit: account.clone(), debit: BalanceSource::Project, amount: 120,
+        });
+        let instruction = PayoutInstruction {
+            account: BalanceSource::Account(account.clone()),
+            amount: 100,
+            fee_limit: 10,
+            destination: id(&env, 3),
+            native_recipient: None,
+        };
+        client.reserve_ledger_payout(&allocator, &9, &reference, &instruction);
+        token::Client::new(&env, &asset).burn(&wallet, &105);
+        assert!(client.try_settle_ledger_payout_partial(&allocator, &9, &reference, &80, &5, &evidence).is_err());
+        for (spent, fee) in [(0, 5), (100, 5), (101, 5), (80, 11), (80, 5)] {
+            assert!(client.try_settle_ledger_payout_partial(&settler, &9, &reference, &spent, &fee, &evidence).is_err());
+        }
+        assert_eq!(client.get_ledger_balance(&9, &account), LedgerBalance { available: 10, reserved: 110 });
+        assert_eq!(client.get_ledger_payout(&9, &reference).state, PayoutState::Reserved);
+
+        issuer.mint(&wallet, &20);
+        client.pause_contract(&owner);
+        client.settle_ledger_payout_partial(&settler, &9, &reference, &80, &5, &evidence);
+        client.settle_ledger_payout_partial(&settler, &9, &reference, &80, &5, &evidence);
+        assert!(client.try_settle_ledger_payout_partial(&settler, &9, &reference, &81, &5, &evidence).is_err());
+        assert!(client.try_settle_ledger_payout_partial(&settler, &9, &reference, &80, &5, &id(&env, 7)).is_err());
+        assert!(client.try_settle_ledger_payout(&settler, &9, &reference, &5, &evidence).is_err());
+        assert!(client.try_release_ledger_payout(&settler, &9, &reference, &evidence).is_err());
+        assert_eq!(client.get_ledger_payout(&9, &reference), LedgerPayout {
+            instruction, state: PayoutState::Settled, fee: 5, evidence: PayoutEvidence::Verified(evidence),
+        });
+        assert_eq!(client.get_ledger_balance(&9, &account), LedgerBalance { available: 35, reserved: 0 });
+        assert_eq!(client.get_ledger_totals(&9), LedgerTotals { available: 35, ..LedgerTotals::default() });
+        env.as_contract(&contract, || {
+            assert_eq!(env.storage().persistent().get(&LedgerKey::PayoutSpent(9, reference)), Some(80u128));
+        });
     }
 
     #[test]
