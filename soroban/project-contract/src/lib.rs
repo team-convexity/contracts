@@ -1551,6 +1551,25 @@ impl ProjectContract {
         payment_ledger::conclude(&env, &caller, project_id, reference, evidence, payment_ledger::Disposition::External(fee))
     }
 
+    pub fn settle_ledger_payout_partial(
+        env: Env,
+        caller: Address,
+        project_id: u64,
+        reference: BytesN<32>,
+        spent: u128,
+        fee: u128,
+        evidence: BytesN<32>,
+    ) -> Result<(), ContractError> {
+        payment_ledger::conclude(
+            &env,
+            &caller,
+            project_id,
+            reference,
+            evidence,
+            payment_ledger::Disposition::PartialExternal { spent, fee },
+        )
+    }
+
     pub fn release_ledger_payout(
         env: Env, caller: Address, project_id: u64, reference: BytesN<32>, evidence: BytesN<32>,
     ) -> Result<(), ContractError> {
